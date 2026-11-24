@@ -1,50 +1,132 @@
+"""Точка входа: polling (локально) или webhook + /health (Render)."""
+
 import asyncio
+import hashlib
 import logging
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.enums import ChatAction
-from aiogram.filters import CommandStart
-from bot.config import BOT_TOKEN
-from bot.services.ai import generate_answer
+import signal
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-)
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
+from bot.config import WEBHOOK_PATH, ConfigError, get_settings
+from bot.database import db
+from bot.handlers import user as user_handlers
+from bot.services import scheduler
+from bot.services.ai import close_ai
 
-
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message) -> None:
-    await message.answer(
-        "Готов к работе. Напиши свой вопрос или задачу — отвечу коротко и по делу."
-    )
+logger = logging.getLogger(__name__)
 
 
-@dp.message(F.text)
-async def handle_text(message: types.Message) -> None:
-    await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
-    reply_text = await generate_answer(message.text)
-
-    # Telegram запрещает сообщения длиннее 4096 символов — режем на безопасные части
-    for i in range(0, len(reply_text), 4000):
-        await message.answer(reply_text[i : i + 4000])
+def _webhook_secret(bot_token: str) -> str:
+    """Секрет для заголовка X-Telegram-Bot-Api-Secret-Token (только [A-Za-z0-9_-], до 256 символов)."""
+    return hashlib.sha256(f"webhook:{bot_token}".encode()).hexdigest()
 
 
-@dp.message()
-async def handle_non_text(message: types.Message) -> None:
-    await message.answer("Пока я принимаю только текстовые сообщения.")
+async def on_startup(bot: Bot, dispatcher: Dispatcher) -> None:
+    settings = get_settings()
+
+    await db.init_db()
+    scheduler.init_scheduler(bot)
+    scheduler.start_scheduler()
+    await scheduler.restore_tasks()
+
+    if settings.use_webhook:
+        await bot.set_webhook(
+            url=settings.webhook_full_url,
+            secret_token=_webhook_secret(settings.bot_token),
+            allowed_updates=dispatcher.resolve_used_update_types(),
+            drop_pending_updates=True,
+        )
+        logger.info("Webhook установлен: %s", settings.webhook_full_url)
+    else:
+        await bot.delete_webhook(drop_pending_updates=True)
+        logger.info("Режим polling")
+
+
+async def on_shutdown() -> None:
+    scheduler.shutdown_scheduler()
+    await close_ai()
+    await db.close_db()
+    logger.info("Ресурсы освобождены")
+
+
+async def health(_: web.Request) -> web.Response:
+    return web.Response(text="OK", status=200)
+
+
+def _build_dispatcher() -> Dispatcher:
+    dp = Dispatcher()
+    dp.include_router(user_handlers.router)
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+    return dp
+
+
+async def run_polling(bot: Bot, dp: Dispatcher) -> None:
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+async def run_webhook(bot: Bot, dp: Dispatcher) -> None:
+    settings = get_settings()
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=_webhook_secret(settings.bot_token),
+    ).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)  # вызывает dp.startup / dp.shutdown вместе с приложением
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=settings.port)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:  # Windows
+            pass
+
+    try:
+        await site.start()
+        logger.info("HTTP-сервер запущен на порту %d", settings.port)
+        await stop_event.wait()
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
 
 
 async def main() -> None:
-    await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("Бот запущен. Нажми Ctrl + C для остановки.")
-    await dp.start_polling(bot)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+    )
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
+
+    try:
+        settings = get_settings()
+    except ConfigError as exc:
+        raise SystemExit(f"Ошибка конфигурации: {exc}") from None
+
+    bot = Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(link_preview_is_disabled=True),
+    )
+    dp = _build_dispatcher()
+
+    if settings.use_webhook:
+        await run_webhook(bot, dp)
+    else:
+        await run_polling(bot, dp)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
-        logging.info("Бот остановлен вручную.")
+    except (KeyboardInterrupt, SystemExit):
+        pass
