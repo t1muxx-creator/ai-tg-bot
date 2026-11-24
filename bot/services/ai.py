@@ -53,25 +53,20 @@ async def _call_model(model_name: str, user_text: str) -> str:
                 temperature=0.3,
             ),
         ),
-        timeout=20.0,
+        timeout=7.0,
     )
     return response.text or ""
 
 
 async def generate_answer(user_text: str) -> str:
-    # 1. Две попытки на основной модели с паузой 1.5 сек при перегрузке (503)
-    for attempt in range(2):
-        try:
-            text = await _call_model(PRIMARY_MODEL, user_text)
-            if text:
-                logging.info(f"Ответ получен от {PRIMARY_MODEL}")
-                return text
-        except Exception as e:
-            logging.warning(f"{PRIMARY_MODEL} (попытка {attempt + 1}) недоступна: {e}")
-            if attempt == 0:
-                await asyncio.sleep(1.5)
+    try:
+        text = await _call_model(PRIMARY_MODEL, user_text)
+        if text:
+            logging.info(f"Ответ получен от {PRIMARY_MODEL}")
+            return text
+    except Exception as e:
+        logging.warning(f"{PRIMARY_MODEL} недоступна, переключаюсь на резерв: {e}")
 
-    # 2. Автопереключение на резервные доступные модели Gemini
     for fallback_model in await _get_fallback_models():
         try:
             text = await _call_model(fallback_model, user_text)
@@ -81,4 +76,4 @@ async def generate_answer(user_text: str) -> str:
         except Exception as e:
             logging.warning(f"Резервная модель {fallback_model} не ответила: {e}")
 
-    return "Все модели Gemini сейчас перегружены на стороне Google. Повтори запрос через 10–15 секунд."
+    return "Серверы Google сейчас перегружены. Повтори запрос через пару секунд."
