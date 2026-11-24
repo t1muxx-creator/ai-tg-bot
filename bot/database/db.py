@@ -1,4 +1,4 @@
-"""PostgreSQL (Neon) через asyncpg: пул, схема, сообщения, факты, задачи, лимиты."""
+"""PostgreSQL (Neon) через asyncpg: пул, схема, сообщения, факты, задачи, лимиты, модели."""
 
 import asyncio
 import logging
@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
 
-from bot.config import get_settings
+from bot.config import DEFAULT_MODEL, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,21 @@ _RETRYABLE = (
     TimeoutError,
 )
 
-SCHEMA_SQL = """
+SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS users (
+    user_id        BIGINT PRIMARY KEY,
+    selected_model TEXT        NOT NULL DEFAULT '{DEFAULT_MODEL}',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS selected_model TEXT NOT NULL DEFAULT '{DEFAULT_MODEL}';
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_user_id ON users (user_id);
+
 CREATE TABLE IF NOT EXISTS messages (
     id         BIGSERIAL PRIMARY KEY,
     user_id    BIGINT      NOT NULL,
@@ -136,6 +150,32 @@ async def _run(method: str, query: str, *args: Any) -> Any:
                 raise
             logger.warning("Соединение с БД потеряно (%s), повторяю запрос", exc)
             await asyncio.sleep(1)
+
+
+# ---------------------------------------------------------------- пользователи
+
+async def get_user_model(user_id: int) -> str | None:
+    """Выбранная пользователем модель или None, если выбор ещё не сделан."""
+    value = await _run(
+        "fetchval",
+        "SELECT selected_model FROM users WHERE user_id = $1",
+        user_id,
+    )
+    return str(value) if value else None
+
+
+async def set_user_model(user_id: int, model: str) -> None:
+    await _run(
+        "execute",
+        """
+        INSERT INTO users (user_id, selected_model)
+        VALUES ($1, $2)
+        ON CONFLICT (user_id)
+        DO UPDATE SET selected_model = EXCLUDED.selected_model, updated_at = now()
+        """,
+        user_id,
+        model,
+    )
 
 
 # ---------------------------------------------------------------- лимиты

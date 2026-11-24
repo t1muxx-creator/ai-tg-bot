@@ -1,4 +1,4 @@
-"""Загрузка и валидация переменных окружения."""
+"""Загрузка и валидация переменных окружения, список моделей."""
 
 import os
 from dataclasses import dataclass
@@ -12,6 +12,31 @@ WEBHOOK_PATH = "/webhook"
 
 class ConfigError(RuntimeError):
     """Ошибка конфигурации .env."""
+
+
+@dataclass(frozen=True, slots=True)
+class ModelOption:
+    id: str
+    title: str
+    note: str
+
+
+MODEL_OPTIONS = (
+    ModelOption("openrouter/free", "Авто-выбор", "любая свободная"),
+    ModelOption("nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning", "быстрая для чата"),
+    ModelOption("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra", "логика и код"),
+    ModelOption("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL", "универсальная"),
+    ModelOption("baidu/ernie-5.5-flash-preview:free", "ERNIE 5.5 Flash", "быстрая 280B"),
+    ModelOption("particle-ai/particle-1:free", "Particle-1", "код"),
+    ModelOption("google/gemma-4-31b-it:free", "Gemma 4 31B", "умная"),
+    ModelOption("google/gemma-4-26b-a4b-it:free", "Gemma 4 26B", "быстрая"),
+)
+
+_MODELS_BY_ID: dict[str, ModelOption] = {m.id: m for m in MODEL_OPTIONS}
+
+
+def get_model_option(model_id: str) -> ModelOption | None:
+    return _MODELS_BY_ID.get(model_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,3 +103,10 @@ def _load_settings() -> Settings:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     return _load_settings()
+
+
+def resolve_model(selected: str | None) -> str:
+    """Модель пользователя, если она есть в списке; иначе модель по умолчанию из .env."""
+    if selected and selected in _MODELS_BY_ID:
+        return selected
+    return get_settings().openrouter_model

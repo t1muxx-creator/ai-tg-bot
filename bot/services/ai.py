@@ -2,12 +2,13 @@
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
-from bot.config import get_settings
+from bot.config import get_settings, resolve_model
 from bot.database import db
 from bot.services.tools import TOOLS_SCHEMA, execute_tool
 
@@ -17,10 +18,13 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 REQUEST_TIMEOUT = 20
 RETRY_DELAY = 1.5
 MAX_TOOL_ROUNDS = 5
-MAX_TOKENS = 1024
+MAX_TOKENS = 1500
+MAX_STORED_LENGTH = 4000
 
-EMPTY_REPLY = "Не удалось сформировать ответ. Попробуйте переформулировать запрос."
+EMPTY_REPLY = "Не получилось сформулировать ответ. Попробуй спросить иначе."
 TOOLS_DONE_REPLY = "Готово."
+
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 _client: AsyncOpenAI | None = None
 
@@ -56,32 +60,45 @@ async def close_ai() -> None:
 def _build_system_prompt(facts: dict[str, str], user_name: str) -> str:
     now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC, %A")
     facts_block = (
-        "\n".join(f"- {k}: {v}" for k, v in facts.items()) if facts else "пока ничего не известно"
+        "\n".join(f"• {k}: {v}" for k, v in facts.items()) if facts else "пока ничего не известно"
     )
     return (
-        "Ты — дружелюбный и полезный ассистент в Telegram с долговременной памятью. "
-        "Отвечай на языке пользователя, кратко и по делу, обычным текстом без Markdown-разметки.\n\n"
+        "Ты — живой собеседник в Telegram с долговременной памятью, а не справочная служба. "
+        "Пиши по-человечески: без официоза, канцелярита, занудства и дежурных фраз вроде "
+        "«Конечно!», «Рад помочь», «Как ИИ-ассистент я…». Сразу к сути, без лишних вступлений "
+        "и без пересказа вопроса.\n\n"
+        "ТОН. Подстраивайся под собеседника: язык, «ты»/«вы», формальность, сленг, длину "
+        "сообщений и количество эмодзи бери из его последних сообщений. Пишет коротко и "
+        "расслабленно — отвечай так же. Пишет серьёзно и по делу — без шуток и болтовни. "
+        "Имя используй редко и только к месту.\n\n"
+        "ОФОРМЛЕНИЕ (строго):\n"
+        "1. Разбивай текст на короткие абзацы по 2–3 предложения, между абзацами — пустая строка. "
+        "Читать будут с телефона, стена текста недопустима.\n"
+        "2. Markdown ЗАПРЕЩЁН: никаких **, __, ##, *, ``` и дефисов или звёздочек для списков.\n"
+        "3. Для выделения разрешены ТОЛЬКО HTML-теги <b>…</b> (важное), <i>…</i> (акцент) "
+        "и <code>…</code> (код, команды, имена файлов, значения). Других тегов нет. "
+        "Выделяй экономно.\n"
+        "4. Для списков используй символ «•» в начале каждой строки.\n"
+        "5. Символы < > & вне тегов пиши как &lt; &gt; &amp;.\n\n"
         f"Текущее время: {now}.\n"
         f"Имя в Telegram: {user_name}.\n"
-        f"Известные факты о пользователе:\n{facts_block}\n\n"
-        "Правила работы с инструментами:\n"
-        "- Если пользователь сообщает устойчивый факт о себе (имя, город, профессия, "
-        "предпочтения) — сохрани его через save_user_fact.\n"
-        "- Для напоминаний вызывай create_reminder. Если время относительное "
-        "(«через 30 минут») — используй delay_minutes. Если указано точное время, "
-        "переведи его в UTC с учётом часового пояса пользователя из фактов; если пояс "
-        "неизвестен — уточни его у пользователя, а не угадывай.\n"
-        "- Чтобы показать задачи — list_tasks, чтобы отменить или закрыть — complete_task "
+        f"Что известно о собеседнике:\n{facts_block}\n\n"
+        "РАБОТА С ИНСТРУМЕНТАМИ:\n"
+        "• Если собеседник сообщает устойчивый факт о себе (имя, город, профессия, "
+        "часовой пояс, предпочтения) — сохрани его через save_user_fact.\n"
+        "• Для напоминаний вызывай create_reminder. Относительное время («через 30 минут») — "
+        "delay_minutes. Точное время переведи в UTC с учётом часового пояса из фактов; "
+        "если пояс неизвестен — спроси, а не угадывай.\n"
+        "• Показать задачи — list_tasks, отменить или закрыть — complete_task "
         "(id бери из list_tasks).\n"
-        "- После выполнения инструмента коротко подтверди результат пользователю."
+        "• После инструмента коротко подтверди результат своими словами."
     )
 
 
-async def _request(messages: list[dict[str, Any]], use_tools: bool) -> Any:
+async def _request(model: str, messages: list[dict[str, Any]], use_tools: bool) -> Any:
     """Один запрос к модели: таймаут 20 с, 1 повтор при сбое. Возвращает message."""
-    settings = get_settings()
     kwargs: dict[str, Any] = {
-        "model": settings.openrouter_model,
+        "model": model,
         "messages": messages,
         "temperature": 0.7,
         "max_tokens": MAX_TOKENS,
@@ -114,7 +131,7 @@ async def _request(messages: list[dict[str, Any]], use_tools: bool) -> Any:
         else:
             break
 
-    logger.error("OpenRouter недоступен: %r", last_exc)
+    logger.error("OpenRouter недоступен (модель %s): %r", model, last_exc)
     raise AIUnavailableError(str(last_exc), status_code=last_status) from last_exc
 
 
@@ -136,12 +153,19 @@ def _assistant_tool_message(message: Any) -> dict[str, Any]:
     }
 
 
+def _clean(text: str | None) -> str:
+    """Убирает блоки рассуждений <think>…</think>, которые добавляют некоторые модели."""
+    return _THINK_RE.sub("", text or "").strip()
+
+
 async def generate_reply(user_id: int, chat_id: int, user_text: str, user_name: str) -> str:
-    """Формирует ответ ИИ с учётом памяти и выполняет вызовы инструментов."""
-    facts, history = await asyncio.gather(
+    """Формирует ответ ИИ с учётом памяти и выбранной модели, выполняет tool_calls."""
+    facts, history, selected = await asyncio.gather(
         db.get_facts(user_id),
         db.get_recent_messages(user_id),
+        db.get_user_model(user_id),
     )
+    model = resolve_model(selected)
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _build_system_prompt(facts, user_name)},
@@ -156,17 +180,17 @@ async def generate_reply(user_id: int, chat_id: int, user_text: str, user_name: 
 
     for _ in range(MAX_TOOL_ROUNDS):
         try:
-            message = await _request(messages, use_tools)
+            message = await _request(model, messages, use_tools)
         except AIUnavailableError as exc:
             if use_tools and exc.status_code in (400, 404):
-                logger.warning("Модель не поддерживает tools, продолжаю без них")
+                logger.warning("Модель %s не поддерживает tools, продолжаю без них", model)
                 use_tools = False
                 continue
             raise
 
         tool_calls = message.tool_calls if use_tools else None
         if not tool_calls:
-            text = (message.content or "").strip()
+            text = _clean(message.content)
             finished = True
             break
 
@@ -178,17 +202,14 @@ async def generate_reply(user_id: int, chat_id: int, user_text: str, user_name: 
 
     if not finished:
         # Лимит раундов исчерпан — просим итоговый ответ без инструментов.
-        message = await _request(messages, False)
-        text = (message.content or "").strip()
+        message = await _request(model, messages, False)
+        text = _clean(message.content)
 
+    should_store = bool(text) or tools_used
     if not text:
         text = TOOLS_DONE_REPLY if tools_used else EMPTY_REPLY
-    else:
-        await db.add_message(user_id, "user", user_text)
-        await db.add_message(user_id, "assistant", text)
-        return text
 
-    if tools_used:
-        await db.add_message(user_id, "user", user_text)
-        await db.add_message(user_id, "assistant", text)
+    if should_store:
+        await db.add_message(user_id, "user", user_text[:MAX_STORED_LENGTH])
+        await db.add_message(user_id, "assistant", text[:MAX_STORED_LENGTH])
     return text
