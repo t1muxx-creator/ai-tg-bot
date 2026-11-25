@@ -9,6 +9,17 @@ from dotenv import load_dotenv
 DEFAULT_MODEL = "openrouter/free"
 WEBHOOK_PATH = "/webhook"
 
+# Модели, которые принимают изображения (image_url).
+VISION_PRIMARY_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+VISION_FALLBACK_MODEL = "google/gemma-4-31b-it:free"
+VISION_MODELS: frozenset[str] = frozenset(
+    {
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+    }
+)
+
 
 class ConfigError(RuntimeError):
     """Ошибка конфигурации .env."""
@@ -39,6 +50,10 @@ def get_model_option(model_id: str) -> ModelOption | None:
     return _MODELS_BY_ID.get(model_id)
 
 
+def model_supports_vision(model_id: str) -> bool:
+    return model_id in VISION_MODELS
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     bot_token: str
@@ -48,6 +63,7 @@ class Settings:
     webhook_url: str
     port: int
     daily_limit: int
+    groq_api_key: str = ""
 
     @property
     def use_webhook(self) -> bool:
@@ -97,6 +113,7 @@ def _load_settings() -> Settings:
         webhook_url=webhook_url,
         port=_get_int("PORT", 8080),
         daily_limit=_get_int("DAILY_LIMIT", 50),
+        groq_api_key=os.getenv("GROQ_API_KEY", "").strip(),
     )
 
 
