@@ -92,7 +92,7 @@ def _prepare_dsn(url: str) -> str:
 
 
 async def init_db() -> None:
-    """Создаёт пул (с ретраями на пробуждение Neon) и таблицы."""
+    """Создаёт пул (с ретраями на пробуждение Neon), таблицы и чистит старые записи."""
     global _pool
     if _pool is not None:
         return
@@ -126,6 +126,14 @@ async def init_db() -> None:
             await asyncio.sleep(delay)
 
     await _run("execute", SCHEMA_SQL)
+
+    try:
+        removed = await cleanup_old_usage()
+        if removed:
+            logger.info("Очищено старых записей daily_usage: %d", removed)
+    except Exception:
+        logger.exception("Не удалось очистить daily_usage")
+
     logger.info("База данных готова")
 
 
@@ -179,6 +187,16 @@ async def set_user_model(user_id: int, model: str) -> None:
 
 
 # ---------------------------------------------------------------- лимиты
+
+async def cleanup_old_usage(days: int = 30) -> int:
+    """Удаляет строки daily_usage старше `days` дней. Возвращает число удалённых."""
+    status: str = await _run(
+        "execute",
+        "DELETE FROM daily_usage WHERE day < (now() AT TIME ZONE 'UTC')::date - $1::int",
+        days,
+    )
+    return int(status.split()[-1])
+
 
 async def check_and_increment_limit(user_id: int, limit: int) -> bool:
     """Атомарно увеличивает дневной счётчик (UTC).
